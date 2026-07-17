@@ -1,0 +1,79 @@
+KICKTRACKER v1.2.1 — IN-GAME PLAY-TEST INSTRUCTIONS
+====================================================
+
+Goal: confirm how Blizzard's 12.0.7 client actually delivers events, since
+that's the one thing the offline test suite cannot verify. Everything is
+recorded to a log file automatically — just play, then hand over the file.
+
+
+1. INSTALL THE UPDATED ADDON
+----------------------------
+Copy the KickTracker folder (the one containing KickTracker.toc) into your
+WoW AddOns directory, replacing the old version. Usually:
+
+    World of Warcraft\_retail_\Interface\AddOns\
+
+Then restart the game or /reload.
+
+
+2. BEFORE TESTING, TYPE IN-GAME:
+--------------------------------
+    /console scriptErrors 1
+        (so any Lua error from the new code shows up instead of failing
+        silently)
+
+    /kt log
+        (starts SILENT log recording — no chat spam. Everything the addon
+        detects, skips, or guesses is written to the log with timestamps,
+        including which dungeon/difficulty you're in.)
+
+    Optional: /kt debug additionally prints the same diagnostics to chat
+    live, if you want to watch in real time. Not needed for the log.
+
+
+3. WHAT TO PLAY
+---------------
+In order of importance — the log records everything automatically:
+
+  A) An M+ key            <- the critical test
+  B) A normal dungeon     <- the comparison baseline
+  C) If a friend installs KickTracker too, group with them
+                          <- tests the sync + whisper fallback path
+
+Things worth glancing at on the bars while you play:
+  - Party members' timers showing with a ~ prefix (~14s) = the correlation
+    layer is working (that's the M+ fix for people without the addon).
+  - A friend WITH the addon should show exact timers (no ~).
+
+
+4. AFTER THE RUN
+----------------
+    /kt log
+        (stops recording and appends a session summary line)
+
+    Then LOG OUT or /reload — this is what actually writes the file to
+    disk. The log is inside:
+
+    World of Warcraft\_retail_\WTF\Account\<YOUR ACCOUNT>\SavedVariables\KickTracker.lua
+
+Send me that file (or paste its contents) and I'll read the rest from
+there. That's all you need to do.
+
+
+WHAT I'LL BE LOOKING FOR IN THE LOG (FYI, nothing for you to do)
+----------------------------------------------------------------
+  "spellID secret for unit=partyN - feeding correlation layer"
+      Party cast events still arrive in M+ (load-bearing assumption).
+
+  "nameplate interrupt signal" / "correlation match"
+      Nameplate interrupt events fire and the timing windows work.
+
+  "event skipped - unit token itself is secret" (frequent)
+      Bad news: the unit half is secret too and the correlation layer
+      needs a rework.
+
+  "session summary: secretSkips=... correlMatches=...
+   nameplateInterruptSignals=... nameplateAuraSignals=..."
+      The bottom-line counters. In particular, nameplateAuraSignals=0
+      would mean UNIT_AURA doesn't fire for nameplates on this client
+      (the false-positive suppression would be inactive).

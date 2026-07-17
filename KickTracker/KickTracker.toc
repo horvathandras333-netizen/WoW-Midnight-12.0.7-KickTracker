@@ -1,0 +1,8 @@
+## Interface: 120007
+## Title: KickTracker
+## Notes: Tracks successful interrupts and kick cooldowns for all party members in a movable frame.
+## Author: You
+## Version: 1.2.1
+## SavedVariables: KickTrackerDB
+
+KickTracker.lua
