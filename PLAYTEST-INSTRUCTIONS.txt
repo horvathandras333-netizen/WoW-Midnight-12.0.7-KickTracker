@@ -1,7 +1,7 @@
-KICKTRACKER v1.2.1 — IN-GAME PLAY-TEST INSTRUCTIONS
+KICKTRACKER v1.3.2 — IN-GAME PLAY-TEST INSTRUCTIONS
 ====================================================
 
-Goal: confirm how Blizzard's 12.0.7 client actually delivers events, since
+Goal: confirm how Blizzard's 12.1 client actually delivers events, since
 that's the one thing the offline test suite cannot verify. Everything is
 recorded to a log file automatically — just play, then hand over the file.
 
@@ -41,9 +41,11 @@ In order of importance — the log records everything automatically:
                           <- tests the sync + whisper fallback path
 
 Things worth glancing at on the bars while you play:
-  - Party members' timers showing with a ~ prefix (~14s) = the correlation
-    layer is working (that's the M+ fix for people without the addon).
+  - Party members' timers showing with a ~ prefix (~14s) = the best-effort
+    correlation layer is working in an unrestricted context.
   - A friend WITH the addon should show exact timers (no ~).
+  - In restricted combat, party members without the addon may not update;
+    12.1 disables unsafe correlation when aura payloads are secret.
 
 
 4. AFTER THE RUN
@@ -62,18 +64,22 @@ there. That's all you need to do.
 
 WHAT I'LL BE LOOKING FOR IN THE LOG (FYI, nothing for you to do)
 ----------------------------------------------------------------
-  "spellID secret for unit=partyN - feeding correlation layer"
+  "spellID secret for unit=partyN — feeding correlation layer"
       Party cast events still arrive in M+ (load-bearing assumption).
+
+  "correlation unavailable"
+      Expected in restricted 12.1 combat. Exact party tracking then comes
+      from group sync, so this is informational rather than an error.
 
   "nameplate interrupt signal" / "correlation match"
       Nameplate interrupt events fire and the timing windows work.
 
-  "event skipped - unit token itself is secret" (frequent)
+  "event skipped — unit token itself is secret" (frequent)
       Bad news: the unit half is secret too and the correlation layer
       needs a rework.
 
-  "session summary: secretSkips=... correlMatches=...
+  "session summary: secretSkips=... correlMatches=... correlAuraBlocks=...
    nameplateInterruptSignals=... nameplateAuraSignals=..."
-      The bottom-line counters. In particular, nameplateAuraSignals=0
-      would mean UNIT_AURA doesn't fire for nameplates on this client
-      (the false-positive suppression would be inactive).
+      The bottom-line counters. In restricted 12.1 combat,
+      correlAuraBlocks increasing is expected and means unsafe correlation
+      guesses were rejected.

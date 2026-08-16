@@ -1,6 +1,6 @@
 -- KickTracker.lua
--- Tracks interrupt usage and kick cooldowns for party members.
--- Compatible with WoW Midnight (12.0+) API restrictions.
+-- Tracks interrupt ability usage and kick cooldowns for party members.
+-- Compatible with WoW Midnight (12.1+) API restrictions.
 --
 -- Detection strategy (four layers, all feeding RecordKick):
 --   1. UNIT_SPELLCAST_SUCCEEDED — reliable for the player/pet always; for
@@ -16,13 +16,11 @@
 --      PARTY -> per-member WHISPER fallback chain, so groupmates running
 --      KickTracker get full, exact party coverage even inside M+.
 --   4. Correlation (best-effort, for party members NOT running KickTracker) —
---      inside M+ a party member's cast spellID is secret, but the cast event
---      itself still arrives, and a mob's UNIT_SPELLCAST_INTERRUPTED on its
---      nameplate is fully readable. When exactly one party cast lines up
---      with exactly one nameplate interrupt (and no aura changed on that
---      nameplate at the same instant), we credit that member with a
---      class/spec-guessed interrupt spell. Rows populated this way show a
---      "~" until a stronger signal (layer 1 or 3) confirms the exact spell.
+--      when aura data is readable, a secret party cast can be correlated with
+--      a mob's UNIT_SPELLCAST_INTERRUPTED event. Patch 12.1 makes UNIT_AURA's
+--      payload fully secret in restricted contexts, so correlation is disabled
+--      there: without its aura/proc veto it would create false kick reports.
+--      Rows populated by an allowed correlation show "~" until confirmed.
 
 ---------------------------------------------------------------------------
 -- Constants
@@ -146,6 +144,7 @@ local secretSkips    = 0      -- events dropped due to secret payloads (debug)
 local correlMatches  = 0      -- kicks credited via correlation (debug)
 local interruptSignals = 0    -- nameplate UNIT_SPELLCAST_INTERRUPTED events seen
 local auraSignals      = 0    -- nameplate UNIT_AURA events seen (suppression input)
+local correlAuraBlocks = 0    -- correlation inputs rejected because auras are secret
 local specCache      = {}     -- [guid] = specID, from inspection
 local inspectQueue   = {}
 local inspectPending = nil    -- unit currently awaiting INSPECT_READY
@@ -214,8 +213,8 @@ local function DiagChat(msg)
 end
 
 local function DiagSummary()
-    return string.format("secretSkips=%d correlMatches=%d nameplateInterruptSignals=%d nameplateAuraSignals=%d",
-        secretSkips, correlMatches, interruptSignals, auraSignals)
+    return string.format("secretSkips=%d correlMatches=%d correlAuraBlocks=%d nameplateInterruptSignals=%d nameplateAuraSignals=%d",
+        secretSkips, correlMatches, correlAuraBlocks, interruptSignals, auraSignals)
 end
 
 ---------------------------------------------------------------------------
@@ -233,6 +232,32 @@ local function GetUnits()
     return units
 end
 
+-- Patch 12.1 can make UnitClass and GetInspectSpecialization return secret
+-- values when the unit's identity is secret. Never branch on, index with, or
+-- store one of those values; an unknown class/spec is safe and self-heals on a
+-- later roster refresh or inspection.
+local function IsSecret(value)
+    return issecretvalue and issecretvalue(value) or false
+end
+
+local function GetOpenUnitGUID(unit)
+    local guid = UnitGUID(unit)
+    if IsSecret(guid) then return nil end
+    return guid
+end
+
+local function GetOpenUnitName(unit)
+    local name, realm = UnitName(unit)
+    if IsSecret(name) or IsSecret(realm) then return nil, nil end
+    return name, realm
+end
+
+local function GetOpenUnitClass(unit)
+    local _, class = UnitClass(unit)
+    if IsSecret(class) then return nil end
+    return class
+end
+
 local function FormatTime(seconds)
     if seconds >= 60 then
         return string.format("%dm%02ds", math.floor(seconds / 60), math.floor(seconds % 60))
@@ -247,8 +272,6 @@ end
 local function SpellIcon(spellID)
     if C_Spell and C_Spell.GetSpellTexture then
         return C_Spell.GetSpellTexture(spellID)
-    elseif GetSpellTexture then
-        return GetSpellTexture(spellID)
     end
 end
 
@@ -256,9 +279,20 @@ local function GetOwnSpellCooldown(spellID)
     if C_Spell and C_Spell.GetSpellCooldown then
         local info = C_Spell.GetSpellCooldown(spellID)
         if info then return info.startTime, info.duration end
-    elseif GetSpellCooldown then
-        return GetSpellCooldown(spellID)
     end
+end
+
+-- Patch 12.1 makes UNIT_AURA's entire payload secret whenever general aura
+-- secrecy is active. Correlation depends on readable nameplate aura events to
+-- reject procs/CC that resemble interrupts, so it is unsafe in that state.
+local function AurasAreSecret()
+    if not (C_Secrets and C_Secrets.ShouldAurasBeSecret) then return false end
+    local ok, secret = pcall(C_Secrets.ShouldAurasBeSecret)
+    if not ok then
+        Diag("correlation unavailable — aura secrecy query failed; failing closed")
+        return true
+    end
+    return secret
 end
 
 ---------------------------------------------------------------------------
@@ -282,9 +316,9 @@ end
 
 local function QueueInspect(unit)
     if not (NotifyInspect and CanInspect) then return end
-    local guid = UnitGUID(unit)
+    local guid = GetOpenUnitGUID(unit)
     if not guid or specCache[guid] then return end
-    local _, class = UnitClass(unit)
+    local class = GetOpenUnitClass(unit)
     if not SPEC_GUESS_CLASSES[class] then return end
     for _, queued in ipairs(inspectQueue) do
         if queued == unit then return end
@@ -308,12 +342,12 @@ local function RefreshRoster()
     local seen = {}
     for _, unit in ipairs(GetUnits()) do
         if UnitExists(unit) then
-            local guid = UnitGUID(unit)
+            local guid = GetOpenUnitGUID(unit)
             -- guid can briefly be nil during loading screens even when
             -- UnitExists() is true — a nil table key would hard-error
             if guid then
-                local name     = UnitName(unit) or "Unknown"
-                local _, class = UnitClass(unit)
+                local name  = GetOpenUnitName(unit) or "Unknown"
+                local class = GetOpenUnitClass(unit)
                 seen[guid]     = true
                 if not playerData[guid] then
                     playerData[guid] = {
@@ -389,7 +423,10 @@ local function RecordKick(sourceGUID, spellID, cdEndOverride, isEstimate)
         end
     end
 
-    if spellID then
+    -- Only an API-observed cooldown belongs in seenCD. A direct cast event
+    -- initially uses a baseline estimate; storing that estimate here would
+    -- hide a shorter talented cooldown from PollOwnCooldowns.
+    if spellID and cdEndOverride then
         data.seenCD = data.seenCD or {}
         if cdEnd > (data.seenCD[spellID] or 0) then
             data.seenCD[spellID] = cdEnd
@@ -401,40 +438,57 @@ local function RecordKick(sourceGUID, spellID, cdEndOverride, isEstimate)
 end
 
 ---------------------------------------------------------------------------
--- Group sync: broadcast own kicks as "spellID:playerGUID". GUID-keyed so
--- receivers don't have to do fragile cross-realm name matching.
+-- Group sync: broadcast own kicks as "spellID:playerGUID[:remaining]".
+-- GUID-keyed so receivers don't have to do fragile cross-realm name matching.
+-- The optional remaining cooldown is sent after own-cooldown polling observes
+-- the real talented/spec-specific value. Receivers still accept the original
+-- two-field payload, so v1.2/v1.3.0 clients remain interoperable.
 --
 -- Group channels can be locked down inside some instanced content (the
 -- addon-message equivalent of the secrets restrictions), so on failure we
 -- retry PARTY specifically, then fall back to whispering each member
 -- individually — the same fallback chain BliZzi/InteruptTracker use.
 ---------------------------------------------------------------------------
-local function BroadcastKick(spellID)
+local function TrySendAddonMessage(payload, channel, target)
+    -- Some Blizzard compatibility wrappers return (legacySuccess, result)
+    -- while the current C API returns only result. The enum is reliably the
+    -- final return value in both cases; pcall's own success flag is first.
+    local results = { pcall(C_ChatInfo.SendAddonMessage, MSG_PREFIX, payload, channel, target) }
+    local callOK = results[1]
+    local result = results[#results]
+    return callOK and result == 0, result
+end
+
+local function BroadcastKick(spellID, remaining)
     if not (IsInGroup and IsInGroup()) then return end
     if not (C_ChatInfo and C_ChatInfo.SendAddonMessage) then return end
-    local guid = UnitGUID("player")
+    local guid = GetOpenUnitGUID("player")
     if not guid then return end
     local payload = spellID .. ":" .. guid
+    if type(remaining) == "number" and not IsSecret(remaining)
+       and remaining > 0 and remaining <= 300 then
+        payload = payload .. ":" .. string.format("%.2f", remaining)
+    end
 
     local primaryChan = IsInGroup(LE_PARTY_CATEGORY_INSTANCE) and "INSTANCE_CHAT" or "PARTY"
-    local ok, ret = pcall(C_ChatInfo.SendAddonMessage, MSG_PREFIX, payload, primaryChan)
-    if ok and ret == 0 then return end
+    local sent, ret = TrySendAddonMessage(payload, primaryChan)
+    if sent then return end
     Diag(string.format("broadcast via %s failed (ok=%s ret=%s), trying fallbacks",
-        primaryChan, tostring(ok), tostring(ret)))
+        primaryChan, tostring(sent), tostring(ret)))
 
     if primaryChan ~= "PARTY" then
-        ok, ret = pcall(C_ChatInfo.SendAddonMessage, MSG_PREFIX, payload, "PARTY")
-        if ok and ret == 0 then return end
+        sent, ret = TrySendAddonMessage(payload, "PARTY")
+        if sent then return end
     end
 
     Diag("broadcast falling back to per-member whispers")
     for i = 1, 4 do
         local unit = "party" .. i
         if UnitExists(unit) then
-            local name, realm = UnitName(unit)
+            local name, realm = GetOpenUnitName(unit)
             if name then
                 local target = (realm and realm ~= "") and (name .. "-" .. realm) or name
-                pcall(C_ChatInfo.SendAddonMessage, MSG_PREFIX, payload, "WHISPER", target)
+                TrySendAddonMessage(payload, "WHISPER", target)
             end
         end
     end
@@ -639,8 +693,8 @@ UpdateDisplay = function()
 
         -- Class may still be unresolved from a partial roster load;
         -- retry cheaply on each redraw until we get it
-        if not data.class and data.unit and UnitGUID(data.unit) == entry.guid then
-            local _, class = UnitClass(data.unit)
+        if not data.class and data.unit and GetOpenUnitGUID(data.unit) == entry.guid then
+            local class = GetOpenUnitClass(data.unit)
             if class then data.class = class end
         end
 
@@ -743,11 +797,9 @@ local function ScanOwnInterrupts()
     wipe(ownInterrupts)
     for spellID in pairs(INTERRUPT_SPELLS) do
         local known = false
-        if IsSpellKnown then
-            known = IsSpellKnown(spellID) or IsSpellKnown(spellID, true)  -- true = pet spell
-        end
-        if not known and IsPlayerSpell then
-            known = IsPlayerSpell(spellID)
+        if C_SpellBook and C_SpellBook.IsSpellKnown and Enum and Enum.SpellBookSpellBank then
+            known = C_SpellBook.IsSpellKnown(spellID, Enum.SpellBookSpellBank.Player)
+                 or C_SpellBook.IsSpellKnown(spellID, Enum.SpellBookSpellBank.Pet)
         end
         if known then
             ownInterrupts[#ownInterrupts + 1] = spellID
@@ -756,7 +808,7 @@ local function ScanOwnInterrupts()
 end
 
 local function PollOwnCooldowns()
-    local guid = UnitGUID("player")
+    local guid = GetOpenUnitGUID("player")
     local data = guid and playerData[guid]
     if not data then return end
 
@@ -772,7 +824,15 @@ local function PollOwnCooldowns()
             if cdEnd > seen + 0.5 then
                 Diag(string.format("poll detected own kick spellID=%d cd=%.1fs", spellID, duration))
                 local counted = RecordKick(guid, spellID, cdEnd)
-                if counted then BroadcastKick(spellID) end
+                if counted then
+                    -- A polling-only detection still emits the legacy form
+                    -- first so older clients receive the kick at baseline CD.
+                    BroadcastKick(spellID)
+                end
+                -- Always send this observation once: it refines an earlier
+                -- cast-event broadcast with the real remaining cooldown, or
+                -- serves as the first detection if the cast event was secret.
+                BroadcastKick(spellID, cdEnd - GetTime())
             end
         end
     end
@@ -782,13 +842,15 @@ end
 -- Correlation-based detection — the fallback for party members who DON'T
 -- run KickTracker (so layer 3's sync never reaches us for their kicks).
 --
--- Inside M+ a party member's UNIT_SPELLCAST_SUCCEEDED spellID is secret,
--- but the event still arrives with a readable unit token, and a mob's
--- UNIT_SPELLCAST_INTERRUPTED on its nameplate is fully readable. If exactly
--- one party cast lines up with exactly one nameplate interrupt within a
--- tight window, and no aura changed on that nameplate at the same instant
--- (a proc/buff, not a kick), we credit that member — using a class/spec
--- guess for the spell, since the real spellID is unknowable here.
+-- When aura data is readable, a party member's secret spellcast can be paired
+-- with a mob's readable UNIT_SPELLCAST_INTERRUPTED signal. If exactly one
+-- party cast lines up with exactly one nameplate interrupt within a tight
+-- window, and no aura changed on that nameplate at the same instant (a
+-- proc/buff, not a kick), we credit that member using a class/spec guess.
+--
+-- In 12.1 restricted contexts UNIT_AURA has a fully secret payload. We disable
+-- this layer while C_Secrets.ShouldAurasBeSecret() is true, because silently
+-- losing the aura veto would make the tracker confidently report false kicks.
 --
 -- Ambiguous cases are discarded rather than guessed: zero or multiple
 -- simultaneous nameplate interrupts (the latter usually means AoE CC, not a
@@ -838,7 +900,7 @@ local function ResolveCorrelation()
     end
 
     if matches == 1 then
-        local guid = UnitGUID(matchUnit)
+        local guid = GetOpenUnitGUID(matchUnit)
         local data = guid and playerData[guid]
         if data then
             local spellID = GuessInterruptSpell(guid, data.class)
@@ -874,6 +936,11 @@ local function ScheduleCorrelation()
 end
 
 local function PushPartyCastSignal(unit)
+    if AurasAreSecret() then
+        correlAuraBlocks = correlAuraBlocks + 1
+        Diag("correlation unavailable — 12.1 aura payloads are secret (use group sync for exact party tracking)")
+        return
+    end
     pendingPartyCasts[unit] = GetTime()
     ScheduleCorrelation()
 end
@@ -999,13 +1066,13 @@ EventRegistry:RegisterFrameEventAndCallback("UNIT_SPELLCAST_SUCCEEDED", function
 
     Diag(string.format("direct detection: unit=%s spell=%s (%d)", unit, INTERRUPT_SPELLS[spellID], spellID))
 
-    local guid = UnitGUID(unit)
+    local guid = GetOpenUnitGUID(unit)
     if not guid then return end
 
     -- Add to roster if we haven't seen them yet (e.g. solo with no party)
     if not playerData[guid] then
-        local name     = UnitName(unit) or "Unknown"
-        local _, class = UnitClass(unit)
+        local name  = GetOpenUnitName(unit) or "Unknown"
+        local class = GetOpenUnitClass(unit)
         playerData[guid] = {
             name    = name,
             class   = class,   -- may be nil; self-heals on next redraw
@@ -1026,9 +1093,11 @@ end, eventFrame)
 
 -- Correlation layer, signal side: a mob's cast getting interrupted (its
 -- nameplate) and an aura changing on that same nameplate (suppression —
--- see "Correlation-based detection" above). Both are always readable.
+-- see "Correlation-based detection" above). In 12.1, UNIT_AURA can have a
+-- fully secret payload, so every payload is checked before it is touched.
 EventRegistry:RegisterFrameEventAndCallback("UNIT_SPELLCAST_INTERRUPTED", function(_, unit)
-    if unit and not (issecretvalue and issecretvalue(unit)) and unit:find("^nameplate") then
+    if issecretvalue and issecretvalue(unit) then return end
+    if unit and unit:find("^nameplate") then
         interruptSignals = interruptSignals + 1
         Diag("nameplate interrupt signal: " .. unit)
         pendingInterrupts[unit] = GetTime()
@@ -1037,7 +1106,8 @@ EventRegistry:RegisterFrameEventAndCallback("UNIT_SPELLCAST_INTERRUPTED", functi
 end, eventFrame)
 
 EventRegistry:RegisterFrameEventAndCallback("UNIT_AURA", function(_, unit)
-    if unit and not (issecretvalue and issecretvalue(unit)) and unit:find("^nameplate") then
+    if issecretvalue and issecretvalue(unit) then return end
+    if unit and unit:find("^nameplate") then
         auraSignals = auraSignals + 1  -- counted only; logging each would spam
         pendingAuras[unit] = GetTime()
         ScheduleCorrelation()
@@ -1050,9 +1120,13 @@ end, eventFrame)
 EventRegistry:RegisterFrameEventAndCallback("INSPECT_READY", function(_, guid)
     local unit = inspectPending
     inspectPending = nil
-    if unit and UnitGUID(unit) == guid and GetInspectSpecialization then
+    if IsSecret(guid) then
+        ProcessInspectQueue()
+        return
+    end
+    if unit and GetOpenUnitGUID(unit) == guid and GetInspectSpecialization then
         local specID = GetInspectSpecialization(unit)
-        if specID and specID > 0 then
+        if not IsSecret(specID) and specID and specID > 0 then
             specCache[guid] = specID
         end
     end
@@ -1061,7 +1135,8 @@ end, eventFrame)
 
 -- Receive kicks broadcast by groupmates running KickTracker.
 -- CHAT_MSG_ADDON payload: prefix, text, channel, sender ("Name-Realm")
--- Message format: "spellID:guid" — GUID-keyed, so no name matching and no
+-- Message format: "spellID:guid[:remaining]" — GUID-keyed, with an optional
+-- measured remaining cooldown. The two-field legacy form remains valid.
 -- cross-realm ambiguity. PARTY/INSTANCE_CHAT/RAID are trusted outright;
 -- WHISPER (BroadcastKick's fallback when group channels are locked down)
 -- is only trusted if the whisperer's name AND GUID both match the roster
@@ -1070,18 +1145,20 @@ end, eventFrame)
 EventRegistry:RegisterFrameEventAndCallback("CHAT_MSG_ADDON", function(owner, prefix, text, channel, sender)
     if prefix ~= MSG_PREFIX then return end
 
-    local sidStr, guid = strsplit(":", text or "", 2)
+    local sidStr, guid, remainingStr = strsplit(":", text or "", 3)
     local spellID = tonumber(sidStr)
     if not spellID or not INTERRUPT_SPELLS[spellID] then return end
     if not guid or guid == "" then return end
-    if guid == UnitGUID("player") then return end  -- our own echoed broadcast
+    local remaining = tonumber(remainingStr)
+    if remaining and (remaining <= 0 or remaining > 300) then return end
+    if guid == GetOpenUnitGUID("player") then return end  -- our own echoed broadcast
 
     local data = playerData[guid]
     if not data then return end  -- not someone in our party
 
     if channel == "WHISPER" then
         local senderShort = Ambiguate and Ambiguate(sender, "short") or sender
-        if not data.unit or UnitGUID(data.unit) ~= guid or UnitName(data.unit) ~= senderShort then
+        if not data.unit or GetOpenUnitGUID(data.unit) ~= guid or GetOpenUnitName(data.unit) ~= senderShort then
             return
         end
     elseif channel ~= "PARTY" and channel ~= "INSTANCE_CHAT" and channel ~= "RAID" then
@@ -1089,7 +1166,8 @@ EventRegistry:RegisterFrameEventAndCallback("CHAT_MSG_ADDON", function(owner, pr
     end
 
     Diag(string.format("group sync kick from %s spellID=%d (channel=%s)", tostring(sender), spellID, tostring(channel)))
-    RecordKick(guid, spellID)  -- debounced internally vs. direct detection
+    local cdEnd = remaining and (GetTime() + remaining) or nil
+    RecordKick(guid, spellID, cdEnd)  -- debounced internally vs. direct detection
 end, eventFrame)
 
 ---------------------------------------------------------------------------

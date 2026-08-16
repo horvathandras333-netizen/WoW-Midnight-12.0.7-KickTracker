@@ -11,8 +11,13 @@ local M = {
     onUpdate     = {},   -- { {frame, fn}, ... }
     prints       = {},   -- captured addon print() output
     sentMessages = {},   -- captured C_ChatInfo.SendAddonMessage calls
+    sendResults  = {},   -- [channel] = Enum.SendAddonMessageResult
+    legacyAddonReturn = false, -- return (legacySuccess, result) wrapper form
+    instanceGroup = false,
     fontstrings  = {},   -- every FontString ever created (for text assertions)
     secrets      = {},   -- [value] = true marks a value as "secret"
+    aurasSecret  = false, -- C_Secrets.ShouldAurasBeSecret() result
+    auraSecretError = false, -- make the secrecy predicate throw
     cooldowns    = {},   -- [spellID] = { start, duration } for GetSpellCooldown
     knownSpells  = {},   -- [spellID] = true for IsSpellKnown/IsPlayerSpell
     instanceType = "party",
@@ -134,7 +139,10 @@ function UnitClass(u)
 end
 
 LE_PARTY_CATEGORY_INSTANCE = 2
-function IsInGroup(category) return category == nil end
+function IsInGroup(category)
+    if category == LE_PARTY_CATEGORY_INSTANCE then return M.instanceGroup end
+    return true
+end
 function IsInInstance() return M.instanceType ~= "none", M.instanceType end
 
 function Ambiguate(name, mode) return (name:gsub("%-.*$", "")) end
@@ -150,12 +158,26 @@ end
 ---------------------------------------------------------------------------
 function issecretvalue(v) return M.secrets[v] == true end
 
+C_Secrets = {
+    ShouldAurasBeSecret = function()
+        if M.auraSecretError then error("mock aura secrecy failure") end
+        return M.aurasSecret
+    end,
+}
+
 C_Spell = {
     GetSpellTexture = function(spellID) return 136075 end,
     GetSpellCooldown = function(spellID)
         local cd = M.cooldowns[spellID]
         if cd then return { startTime = cd.start, duration = cd.duration } end
         return { startTime = 0, duration = 0 }
+    end,
+}
+
+Enum = { SpellBookSpellBank = { Player = 0, Pet = 1 } }
+C_SpellBook = {
+    IsSpellKnown = function(spellID, spellBank)
+        return M.knownSpells[spellID] == true
     end,
 }
 
@@ -169,7 +191,10 @@ C_ChatInfo = {
     RegisterAddonMessagePrefix = function(prefix) return true end,
     SendAddonMessage = function(prefix, msg, chan, target)
         table.insert(M.sentMessages, { prefix = prefix, msg = msg, chan = chan, target = target })
-        return 0
+        local result = M.sendResults[chan]
+        if result == nil then result = 0 end
+        if M.legacyAddonReturn then return result == 0, result end
+        return result
     end,
 }
 
