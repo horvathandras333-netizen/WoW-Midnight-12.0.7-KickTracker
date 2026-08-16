@@ -5,8 +5,8 @@
 -- text). Run with any Lua 5.x:
 --   lua test_kicktracker.lua       (from the tests/ directory)
 --
--- What this can NOT verify: Blizzard's actual event delivery in 12.0.7
--- (whether UNIT_AURA fires for nameplate units, which payloads arrive
+-- What this can NOT verify: Blizzard's actual event delivery in 12.1
+-- (whether spellcast events fire for nameplate units, which payloads arrive
 -- secret in which content). Those need /kt debug in a real M+ run.
 
 local scriptDir = (arg and arg[0] or ""):match("^(.*[/\\])") or ""
@@ -71,6 +71,24 @@ check(M.lastInspect == "party3", "boot: druid (multi-interrupt class) queued for
 
 M.FireEvent("INSPECT_READY", "Player-1-P3")  -- resolves Cleo's spec (103 Feral)
 
+-- Patch 12.1 can return secret class/spec values for secret unit identities.
+-- Roster refresh and inspection must tolerate them without branching on a
+-- secret or indexing a lookup table with one.
+local IDENTITY_SECRET = setmetatable({}, { __tostring = function() return "<identity-secret>" end })
+M.secrets[IDENTITY_SECRET] = true
+M.units.party4 = { guid = "Player-1-P4", name = "Dana", class = IDENTITY_SECRET, specID = 102 }
+M.FireEvent("GROUP_ROSTER_UPDATE")
+check(M.lastInspect == "party3", "12.1 identity secrecy: secret class is not inspected or indexed")
+
+M.units.party4.class = "DRUID"
+M.units.party4.specID = IDENTITY_SECRET
+M.FireEvent("GROUP_ROSTER_UPDATE")
+check(M.lastInspect == "party4", "12.1 identity secrecy: readable class can queue inspection")
+M.FireEvent("INSPECT_READY", "Player-1-P4")
+check(true, "12.1 identity secrecy: secret inspection result is safely ignored")
+M.units.party4 = nil
+M.FireEvent("GROUP_ROSTER_UPDATE")
+
 SlashCmdList["KICKTRACKER"]("debug")  -- observable diagnostics from here on
 
 ---------------------------------------------------------------------------
@@ -88,7 +106,8 @@ check(#M.sentMessages == 1 and M.sentMessages[1].msg == "57994:Player-1-ME"
 M.cooldowns[57994] = { start = M.time, duration = 13 }
 M.Advance(0.6)
 check(findPrint("poll detected own kick") ~= nil, "own kick: poll saw the talented cooldown")
-check(#M.sentMessages == 1, "own kick: poll refinement did not rebroadcast")
+check(#M.sentMessages == 2 and M.sentMessages[2].msg:find("^57994:Player%-1%-ME:%d+%.%d+$") ~= nil,
+      "own kick: poll broadcast the measured cooldown refinement")
 check(anyRowText("Memfx  %(1%)") ~= nil, "own kick: counted exactly once")
 
 ---------------------------------------------------------------------------
@@ -105,7 +124,7 @@ M.Advance(0.1)
 
 check(findPrint("correlation match: party2 interrupted nameplate3") ~= nil,
       "correlation: single cast + single interrupt credited to party2")
-check(#M.sentMessages == 1, "correlation: guess NOT broadcast (would misattribute to us)")
+check(#M.sentMessages == 2, "correlation: guess NOT broadcast (would misattribute to us)")
 check(anyRowText("Bob  %(1%)") ~= nil, "correlation: Bob's kick counted")
 check(anyRowText("^~") ~= nil, "correlation: row marked as estimate (~ prefix)")
 
@@ -118,6 +137,11 @@ M.Advance(0.05)
 check(findPrint("group sync kick from Bob") ~= nil, "sync: Bob's own broadcast accepted")
 check(anyRowText("^~") == nil, "sync: estimate marker cleared by confirmed detection")
 check(anyRowText("Bob  %(2%)") == nil, "sync: debounced — same kick not double-counted")
+
+M.FireEvent("CHAT_MSG_ADDON", "KICKTRK", "6552:Player-1-P2:9.50", "PARTY", "Bob-SomeRealm")
+M.Advance(0.05)
+check(anyRowText("^9%.") ~= nil, "sync: measured cooldown refinement updates the receiver")
+check(anyRowText("Bob  %(2%)") == nil, "sync: cooldown refinement does not increment the count")
 
 ---------------------------------------------------------------------------
 -- T4: spec-refined guess for the druid
@@ -161,6 +185,34 @@ M.FireEvent("UNIT_SPELLCAST_INTERRUPTED", "nameplate8")
 M.FireEvent("UNIT_AURA", "nameplate8")
 M.Advance(0.1)
 check(findPrint("correlation suppressed") ~= nil, "aura suppression: simultaneous aura change vetoes the match")
+
+-- 12.1 makes UNIT_AURA's whole payload secret in restricted contexts. The
+-- correlation layer must fail closed there; accepting an interrupt without
+-- the aura/proc veto would generate false positives.
+M.Advance(3)
+clearPrints()
+M.aurasSecret = true
+M.FireEvent("UNIT_SPELLCAST_SUCCEEDED", "party1", "cast-7b", SECRET, 71)
+M.FireEvent("UNIT_SPELLCAST_INTERRUPTED", "nameplate8b")
+M.FireEvent("UNIT_AURA", SECRET)
+M.Advance(0.1)
+check(findPrint("correlation unavailable") ~= nil,
+      "12.1 aura secrecy: correlation fails closed with an actionable diagnostic")
+check(findPrint("correlation match") == nil,
+      "12.1 aura secrecy: no unvetoed kick is guessed")
+M.aurasSecret = false
+
+M.Advance(3)
+clearPrints()
+M.auraSecretError = true
+M.FireEvent("UNIT_SPELLCAST_SUCCEEDED", "party1", "cast-7c", SECRET, 72)
+M.FireEvent("UNIT_SPELLCAST_INTERRUPTED", "nameplate8c")
+M.Advance(0.1)
+check(findPrint("aura secrecy query failed; failing closed") ~= nil,
+      "12.1 aura secrecy: API failure also fails closed")
+check(findPrint("correlation match") == nil,
+      "12.1 aura secrecy: API failure cannot create a kick guess")
+M.auraSecretError = false
 
 ---------------------------------------------------------------------------
 -- T6: whisper fallback validation

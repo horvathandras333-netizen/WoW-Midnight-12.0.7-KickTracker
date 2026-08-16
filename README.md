@@ -1,6 +1,6 @@
 # KickTracker
 
-KickTracker is a World of Warcraft addon that tracks party-member interrupts and displays their cooldowns in a movable frame.
+KickTracker is a World of Warcraft addon that tracks party-member interrupt ability usage and displays cooldown availability in a movable frame. A used interrupt is tracked even when it misses, because the ability is still unavailable until its cooldown ends.
 
 ## Installation
 
@@ -12,11 +12,11 @@ World of Warcraft\_retail_\Interface\AddOns\
 
 Reload the UI or restart the game after installing.
 
-## Current testing limitation
+## Party tracking in patch 12.1
 
-**Current testing suggests that KickTracker is not working reliably at the moment when the other party members do not also have the addon installed.** For the most accurate tracking, all party members should install and enable KickTracker.
+KickTracker tracks your own interrupts locally. It tracks party members exactly when they also run KickTracker, using addon-message synchronization.
 
-This behaviour is still being investigated and may change in a future version.
+Patch 12.1 makes `UNIT_AURA` payloads fully secret in restricted combat. KickTracker therefore disables its best-effort party-cast correlation in those contexts because it can no longer reject proc/CC false positives safely. For complete Mythic+, encounter, and PvP-party coverage, every party member must install and enable the addon.
 
 ## Commands
 
